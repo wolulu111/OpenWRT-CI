@@ -1,0 +1,122 @@
+name: LIBWRT-BUILD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/LIBWRT-BUILD.yml'
+  workflow_dispatch:
+
+permissions: write-all
+
+jobs:
+  build:
+    name: LibWrt-${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ipq60xx
+            subtarget: ipq60xx
+            devices: |
+              CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01=y
+              CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_zn_m2=y
+          - name: ipq807x
+            subtarget: ipq807x
+            devices: |
+              CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_redmi_ax6=y
+    steps:
+      - name: Checkout LibWrt
+        uses: actions/checkout@v4
+        with:
+          repository: wolulu111/LibWrt
+          ref: 25.12-nss
+          path: libwrt
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libncursesw5-dev libreadline-dev \
+            libssl-dev libtool genisoimage jq lrzsz msmtp nano ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-setuptools python3-pyelftools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+          sudo apt-get clean
+          sudo timedatectl set-timezone Asia/Shanghai
+
+      - name: Update Feeds
+        working-directory: libwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate Config
+        working-directory: libwrt
+        env:
+          DEVICES: ${{ matrix.devices }}
+          SUBTARGET: ${{ matrix.subtarget }}
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_$SUBTARGET=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=n
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_luci-app-homeproxy=y
+          CONFIG_PACKAGE_luci-app-ddns-go=y
+          CONFIG_PACKAGE_luci-app-autoreboot=y
+          CONFIG_PACKAGE_luci-app-attendedsysupgrade=n
+          CONFIG_PACKAGE_luci-app-diskmanager=n
+          CONFIG_PACKAGE_luci-app-natmapt=n
+          CONFIG_PACKAGE_luci-app-samba4=n
+          CONFIG_PACKAGE_luci-app-wol=n
+          CONFIG_PACKAGE_luci-app-wolultra=n
+          $DEVICES
+          EOF
+          sed -i "s/192\.168\.[0-9]*\.[0-9]*/192.168.1.1/g; s/hostname='.*'/hostname='OpenWrt'/g" package/base-files/files/bin/config_generate
+          sed -i "s/ssid '.*'/ssid 'LEDE'/g; s/key '.*'/key '88888888'/g" package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+          find ./feeds/luci/collections/ -type f -name "Makefile" -exec sed -i "s/luci-theme-bootstrap/luci-theme-argon/g" {} +
+          make defconfig
+
+      - name: Download Packages
+        working-directory: libwrt
+        run: make download -j$(nproc)
+
+      - name: Compile
+        working-directory: libwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect Firmware
+        working-directory: libwrt
+        if: always()
+        run: |
+          mkdir -p upload
+          find ./bin/targets/qualcommax -type f \( -name "*.bin" -o -name "*.ubi" -o -name "*.img" -o -name "*.tar" -o -name "*.tar.gz" -o -name "*.manifest" -o -name "sha256sums" \) -exec cp -f {} upload/ \;
+          cp -f .config upload/config-${{ matrix.name }}.txt
+          ls -lh upload/
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibWrt-${{ matrix.name }}
+          path: libwrt/upload/
+          if-no-files-found: warn
+
+      - name: Create Release
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="LibWrt-${{ matrix.name }}-$(TZ=UTC-8 date +%y.%m.%d-%H.%M.%S)"
+          gh release create "$TAG" libwrt/upload/* --title "$TAG" --notes "LibWrt NSS 固件 - ${{ matrix.name }}（jdcloud_re-ss-01 / zn_m2 / redmi_ax6）；IP 192.168.1.1 / 主机名 OpenWrt / Wi-Fi LEDE-88888888；argon 主题；含 homeproxy、ddns-go" || true
